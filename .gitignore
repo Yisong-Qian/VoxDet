@@ -1,0 +1,48 @@
+/Flow-Guided-Feature-Aggregation/
+/optical_flow/gmflow/.git.embedded/
+/optical_flow/gmflow/gmflow_ckpt/
+
+# Python cache
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# Editor and OS files
+.idea/
+.vscode/
+.DS_Store
+*.swp
+*.swo
+
+# Checkpoints and experiment outputs
+*.ckpt
+/ckpts/
+/depth_pretraining_ckpt/
+/logs/
+/results/
+/out/
+/slurm_logs/
+/voxdet-semantickitti-cam-gmflow-*/
+events.out.tfevents.*
+fit-profiler.txt-*.txt
+test-profiler.txt-*.txt
+
+# Build artifacts
+*.egg
+*.egg-info/
+.eggs/
+build/
+dist/
+*.so
+*.o
+*.a
+.ninja_deps
+.ninja_log
+
+# Local scratch files
+/packages/mmdetection3d/test
+/packages/mmdetection3d/test.c
+
+/tools/flow_debug/

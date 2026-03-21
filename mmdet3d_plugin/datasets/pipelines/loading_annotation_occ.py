@@ -41,6 +41,15 @@ class LoadAnnotationOcc():
         else:
             gt_occ = torch.tensor(results['gt_occ'])
 
+        history_gt_occ = None
+        if 'history_gt_occ' in results and results['history_gt_occ'] is not None:
+            history_gt_occ = []
+            for item in results['history_gt_occ']:
+                if item is None:
+                    history_gt_occ.append(None)
+                else:
+                    history_gt_occ.append(torch.tensor(item))
+
         if self.is_train:
             if self.apply_bda:
                 rotate_bda, scale_bda, flip_dx, flip_dy, flip_dz = self.sample_bda_augmentation()
@@ -55,6 +64,8 @@ class LoadAnnotationOcc():
         results['img_inputs'] = (imgs, rots, trans, intrins, post_rots, post_trans, bda_rot, sensor2sensors)
         results['img_shape'] = imgs.shape[-2:]
         results['gt_occ'] = gt_occ.long()
+        if history_gt_occ is not None:
+            results['history_gt_occ'] = [h.long() if h is not None else None for h in history_gt_occ]
         
         return results
 

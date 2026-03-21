@@ -99,11 +99,16 @@ class VoxFormerHeadCrossAttention(nn.Module):
         lss_volume_flatten = self.mlp_lss(lss_volume_flatten)
         volume_queries = lss_volume_flatten
 
+        # Guard against NaN/Inf proposals causing empty queries (num_query=0).
+        proposal = torch.nan_to_num(proposal, nan=0.0, posinf=0.0, neginf=0.0)
         if proposal.sum() < 2:
             proposal = torch.ones_like(proposal)
 
         vox_coords, ref_3d = self.vox_coords.clone(), self.ref_3d.clone()
         unmasked_idx = torch.nonzero(proposal.reshape(-1) > 0).view(-1)
+        if unmasked_idx.numel() == 0:
+            proposal = torch.ones_like(proposal)
+            unmasked_idx = torch.nonzero(proposal.reshape(-1) > 0).view(-1)
         masked_idx = torch.nonzero(proposal.reshape(-1) == 0).view(-1)
         
         # Compute seed features of query proposals by deformable cross attention

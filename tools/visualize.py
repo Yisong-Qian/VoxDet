@@ -252,11 +252,17 @@ def get_fov_mask(transform, intr):
                                   pix_z > 0))))
     return fov_mask
 
+# sequence = '08'
+# data_root = 'data/semantickitti/sequences'
+# pred_root = 'CGFormer/sequences/08/predictions'
+# write_root = 'data/codebase/visualize'
+# gt_root = 'data/semantickitti/labels'
+
 sequence = '08'
-data_root = 'data/semantickitti/sequences'
-pred_root = 'CGFormer/sequences/08/predictions'
-write_root = 'data/codebase/visualize'
-gt_root = 'data/semantickitti/labels'
+data_root = '/dss/dssfs05/pn39qo/pn39qo-dss-0001/di97fer/SOAP/data/SemanticKITTI/dataset/sequences'
+pred_root = '/dss/dssfs05/pn39qo/pn39qo-dss-0001/di97fer/VoxDet/visualization/sequences'
+write_root = '/dss/dssfs05/pn39qo/pn39qo-dss-0001/di97fer/VoxDet/visualization/vis'
+gt_root = '/dss/dssfs05/pn39qo/pn39qo-dss-0001/di97fer/SOAP/data/SemanticKITTI/labels'
 calib_file = os.path.join(data_root, sequence, 'calib.txt')
 calib_all = {}
 with open(calib_file, "r") as f:
@@ -273,7 +279,7 @@ lidar2cam[:3, :4] = calib_all["Tr"].reshape(3, 4)
 
 pred_voxels = os.listdir(os.path.join(pred_root, sequence, 'predictions'))
 pred_voxels.sort()
-save_name = 'CGFormer'
+save_name = 'VoxDet'
 vox_origin = np.array([0, -25.6, -2])
 fov_mask = get_fov_mask(lidar2cam, intrin)
 

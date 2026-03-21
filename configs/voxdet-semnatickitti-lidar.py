@@ -1,6 +1,11 @@
-data_root = '/mnt/vita/scratch/datasets/SemanticKITTI/dataset/'
-ann_file = '/mnt/vita/scratch/datasets/SemanticKITTI/dataset/labels/'
-stereo_depth_root = '/mnt/vita/scratch/datasets/SemanticKITTI/depth/'
+# data_root = '/mnt/vita/scratch/datasets/SemanticKITTI/dataset/'
+# ann_file = '/mnt/vita/scratch/datasets/SemanticKITTI/dataset/labels/'
+# stereo_depth_root = '/mnt/vita/scratch/datasets/SemanticKITTI/depth/'
+
+data_root = '/dss/dssfs05/pn39qo/pn39qo-dss-0001/di97fer/SOAP/data/SemanticKITTI/dataset/'
+ann_file = '/dss/dssfs05/pn39qo/pn39qo-dss-0001/di97fer/SOAP/data/SemanticKITTI/labels/'
+stereo_depth_root = '/dss/dssfs05/pn39qo/pn39qo-dss-0001/di97fer/SOAP/data/SemanticKITTI/dataset/depth/'
+
 camera_used = ['left']
 
 dataset_type = 'SemanticKITTIDatasetLC'

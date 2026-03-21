@@ -29,6 +29,10 @@ class pl_model(LightningBaseModel):
         self.save_path = config['save_path']
         self.test_mapping = config['test_mapping']
         self.pretrain = config['pretrain']
+        self._flow_fuser_log_interval = 500
+        self._flow_fuser_last_mean = None
+        self._flow_fuser_last_attn_mean = None
+        self._flow_fuser_last_inject_mean = None
     
     def forward(self, data_dict):
         return self.model(data_dict)
@@ -58,6 +62,57 @@ class pl_model(LightningBaseModel):
 
         return loss
     
+    def on_train_batch_end(self, outputs, batch, batch_idx):
+        if self._flow_fuser_log_interval is None or self._flow_fuser_log_interval <= 0:
+            return
+        if self.global_step % self._flow_fuser_log_interval != 0:
+            return
+        if not self.trainer.is_global_zero:
+            return
+        fuser = getattr(self.model, 'flow_bev_fuser', None)
+        if fuser is None:
+            return
+        weight = None
+        if hasattr(fuser, 'fuse') and len(fuser.fuse) > 0:
+            weight = fuser.fuse[0].weight
+        if weight is None:
+            return
+        w = weight.detach()
+        mean = w.mean().item()
+        std = w.std().item()
+        max_abs = w.abs().max().item()
+        delta = 0.0 if self._flow_fuser_last_mean is None else mean - self._flow_fuser_last_mean
+        self._flow_fuser_last_mean = mean
+        print(
+            f"[FlowBEV] step={self.global_step} mean={mean:.6f} std={std:.6f} "
+            f"max_abs={max_abs:.6f} delta_mean={delta:.6f}"
+        )
+        attn = getattr(fuser, 'attn', None)
+        if attn is not None and len(attn) > 0:
+            attn_weight = attn[0].weight
+            if attn_weight is not None:
+                aw = attn_weight.detach()
+                a_mean = aw.mean().item()
+                a_std = aw.std().item()
+                a_max_abs = aw.abs().max().item()
+                a_delta = 0.0 if self._flow_fuser_last_attn_mean is None else a_mean - self._flow_fuser_last_attn_mean
+                self._flow_fuser_last_attn_mean = a_mean
+                print(
+                    f"[FlowBEV-attn] step={self.global_step} mean={a_mean:.6f} std={a_std:.6f} "
+                    f"max_abs={a_max_abs:.6f} delta_mean={a_delta:.6f}"
+                )
+        inject = getattr(fuser, 'injection_gate', None)
+        if inject is not None:
+            iw = inject.weight.detach()
+            i_mean = iw.mean().item()
+            i_std = iw.std().item()
+            i_max_abs = iw.abs().max().item()
+            i_delta = 0.0 if self._flow_fuser_last_inject_mean is None else i_mean - self._flow_fuser_last_inject_mean
+            self._flow_fuser_last_inject_mean = i_mean
+            print(
+                f"[FlowBEV-inject] step={self.global_step} mean={i_mean:.6f} std={i_std:.6f} "
+                f"max_abs={i_max_abs:.6f} delta_mean={i_delta:.6f}"
+            )
     def validation_step(self, batch, batch_idx):
         
         output_dict = self.forward(batch)
@@ -147,3 +202,44 @@ class pl_model(LightningBaseModel):
                 self.log("{}/IoU_{}".format(prefix,name), torch.tensor(iou, dtype=torch.float32), sync_dist=True)
             metric.reset()
 
+    def on_after_backward(self):
+        # Debug: periodically print FGFA grad norm to confirm it participates in training
+        if self.global_step % 500 != 0:
+            return
+        if not self.trainer.is_global_zero:
+            return
+        fgfa = getattr(self.model, "fgfa_adaptive_aggregator", None)
+        if fgfa is None:
+            return
+        for name, p in fgfa.named_parameters():
+            if p.grad is not None:
+                print(f"[FGFA grad] step={self.global_step} {name} norm={p.grad.norm().item():.6f}")
+                break
+
+    def on_train_epoch_end(self):
+        """Log FGFA weight stats each epoch to verify it is being updated."""
+        fgfa = getattr(self.model, "fgfa_adaptive_aggregator", None)
+        if fgfa is None:
+            return
+        weight = None
+        if hasattr(fgfa, "embedding") and hasattr(fgfa.embedding, "net"):
+            weight = fgfa.embedding.net[0].weight
+        if weight is None:
+            return
+
+        # Detach to avoid autograd tracking; keep on the same device for logging.
+        w = weight.detach()
+        stats = {
+            "fgfa/adaptive_w_mean": w.mean(),
+            "fgfa/adaptive_w_std": w.std(),
+            "fgfa/adaptive_w_maxabs": w.abs().max(),
+        }
+        for k, v in stats.items():
+            self.log(k, v, on_step=False, on_epoch=True, sync_dist=True)
+
+        if self.trainer.is_global_zero:
+            mean = stats["fgfa/adaptive_w_mean"].item()
+            std = stats["fgfa/adaptive_w_std"].item()
+            max_abs = stats["fgfa/adaptive_w_maxabs"].item()
+            print(f"[FGFA] epoch {self.current_epoch} adaptive "
+                  f"mean={mean:.4f} std={std:.4f} max_abs={max_abs:.4f}")

@@ -1,6 +1,11 @@
-data_root = '/mnt/vita/scratch/datasets/SemanticKITTI/dataset/'
-ann_file = '/mnt/vita/scratch/datasets/SemanticKITTI/dataset/labels/'
-stereo_depth_root = '/mnt/vita/scratch/datasets/SemanticKITTI/depth/'
+# data_root = '/mnt/vita/scratch/datasets/SemanticKITTI/dataset/'
+# ann_file = '/mnt/vita/scratch/datasets/SemanticKITTI/dataset/labels/'
+# stereo_depth_root = '/mnt/vita/scratch/datasets/SemanticKITTI/depth/'
+
+data_root = '/dss/dssfs05/pn39qo/pn39qo-dss-0001/di97fer/SOAP/data/SemanticKITTI/dataset/'
+ann_file = '/dss/dssfs05/pn39qo/pn39qo-dss-0001/di97fer/SOAP/data/SemanticKITTI/labels/'
+stereo_depth_root = '/dss/dssfs05/pn39qo/pn39qo-dss-0001/di97fer/SOAP/data/SemanticKITTI/dataset/depth/'
+
 camera_used = ['left']
 
 dataset_type = 'SemanticKITTIDataset'
@@ -325,4 +330,4 @@ lr_scheduler = dict(
 )
 # optimizer_config = dict(grad_clip=dict(max_norm=20, norm_type=2))
 # sync_bn = True # Turn on sync BN if you uise more than 2 GPUs, which may (not must) improve the performance.
-load_from='/mnt/vita/scratch/vita-students/users/wuli/code/VoxDet_dev/ckpt/preatrain_depth_model.ckpt'
+load_from='/dss/dssfs05/pn39qo/pn39qo-dss-0001/di97fer/VoxDet/depth_pretraining_ckpt/preatrain_depth_model.ckpt'

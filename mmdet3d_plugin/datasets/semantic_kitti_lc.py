@@ -118,6 +118,10 @@ class SemanticKITTIDatasetLC(Dataset):
             sequence=info['sequence'],
             frame_id=info['frame_id'],
         )
+        pose = info.get('pose', None)
+        if pose is not None:
+            input_dict['T_w_t'] = pose
+            input_dict['lidar2global'] = pose
 
         # load images, intrins, extrins, voxels
         image_paths = []
@@ -160,6 +164,8 @@ class SemanticKITTIDatasetLC(Dataset):
             T_velo_2_cam = calib["Tr"]
             proj_matrix_2 = P2 @ T_velo_2_cam
             proj_matrix_3 = P3 @ T_velo_2_cam
+            pose_path = os.path.join(self.data_root, "sequences", sequence, "poses.txt")
+            poses = self.read_poses(pose_path, T_velo_2_cam)
 
             voxel_base_path = os.path.join(self.ann_file, sequence)
             img_base_path = os.path.join(self.data_root, "sequences", sequence)
@@ -183,6 +189,12 @@ class SemanticKITTIDatasetLC(Dataset):
                     voxel_path = None
                     voxel_1_2_path = None
 
+                pose = None
+                if poses is not None:
+                    pose_idx = int(img_id)
+                    if pose_idx < len(poses):
+                        pose = poses[pose_idx]
+
                 scans.append({
                     "img_2_path": img_2_path,
                     "img_3_path": img_3_path,
@@ -196,7 +208,8 @@ class SemanticKITTIDatasetLC(Dataset):
                     "proj_matrix_3": proj_matrix_3,
                     "voxel_path": voxel_path,
                     "voxel_1_2_path": voxel_1_2_path,
-                    "stereo_depth_path": stereo_depth_path
+                    "stereo_depth_path": stereo_depth_path,
+                    "pose": pose,
                 })
 
         return scans  # return to self.data_infos
@@ -237,6 +250,26 @@ class SemanticKITTIDatasetLC(Dataset):
         calib_out["Tr"][:3, :4] = calib_all["Tr"].reshape(3, 4)
 
         return calib_out
+
+    @staticmethod
+    def read_poses(pose_path, Tr=None):
+        if pose_path is None or (not os.path.exists(pose_path)):
+            return None
+        poses = []
+        Tr_mat = Tr if Tr is not None else np.eye(4)
+        with open(pose_path, "r") as f:
+            for line in f.readlines():
+                line = line.strip()
+                if not line:
+                    continue
+                values = np.fromstring(line, sep=" ")
+                if values.shape[0] != 12:
+                    continue
+                pose = np.eye(4, dtype=np.float32)
+                pose[:3, :4] = values.reshape(3, 4)
+                pose = pose @ Tr_mat
+                poses.append(pose.astype(np.float32))
+        return poses
 
     def _rand_another(self, idx):
         """Randomly get another item with the same flag.

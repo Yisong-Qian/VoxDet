@@ -8,7 +8,7 @@ from timm.layers import DropPath
 from torchvision.ops import DeformConv2d
 
 
-
+#3D 投影到TPV平面
 class DensePooling(nn.Module):
 
     def __init__(self, dim):
@@ -51,6 +51,7 @@ class SpatiallyDecoupledFPN(BaseModule):
         use_bias=False,
         share_fpn=False,
         adaptive_pooling=True,
+        return_reg_tpv_planes=False,
 
     ) -> None:
         super().__init__()
@@ -64,6 +65,8 @@ class SpatiallyDecoupledFPN(BaseModule):
         self.fp16_enabled = False
         self.share_fpn = share_fpn
         self.upsample_cfg = upsample_cfg.copy()
+        self.return_reg_tpv_planes = return_reg_tpv_planes
+        self._last_reg_tpv_planes = None
 
 
         if end_level == -1:
@@ -160,6 +163,8 @@ class SpatiallyDecoupledFPN(BaseModule):
     def forward(self, inputs):
         assert len(inputs) == len(self.in_channels)
 
+        self._last_reg_tpv_planes = None
+
         laterals_cls = [inputs[i] for i in range(self.start_level, self.backbone_end_level + 1)]
         laterals_box = [inputs[i] for i in range(self.start_level, self.backbone_end_level + 1)]
 
@@ -184,7 +189,12 @@ class SpatiallyDecoupledFPN(BaseModule):
                 size=laterals_box[i].shape[2:],
                 **self.upsample_cfg,
             )
-            laterals_box[i] = self.sp_tpvs_reg[i](laterals_box[i])
+            if self.return_reg_tpv_planes and i == 0:
+                tpv_out, tpv_planes = self.sp_tpvs_reg[i](laterals_box[i], return_planes=True)
+                self._last_reg_tpv_planes = tpv_planes
+                laterals_box[i] = tpv_out
+            else:
+                laterals_box[i] = self.sp_tpvs_reg[i](laterals_box[i])
             laterals_box[i] = torch.cat([laterals_box[i], x2], dim=1)
 
             lateral_conv_reg =  self.lateral_convs_cls[i] if self.share_fpn else self.lateral_convs_reg[i]
@@ -241,7 +251,7 @@ class TPVDecoupleModule(nn.Module):
         self.fuse_gn   = nn.GroupNorm(gn_groups, in_channels)
         self.fuse_act  = nn.ReLU(inplace=True)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, return_planes: bool = False):
         if self.adaptive_pooling:
             weights = self.weights_conv(x)  # (B, 3, X, Y, Z)
             feat_xy = self.pool_xy(x, weights)  # (B, C, X, Y)
@@ -274,4 +284,6 @@ class TPVDecoupleModule(nn.Module):
         out = self.fuse_gn(out)
         out = self.fuse_act(out)
 
+        if return_planes:
+            return x + out, (def_xy, def_yz, def_zx)
         return x + out
