@@ -1,3 +1,4 @@
+import os
 import mmcv
 import torch
 import numpy as np
@@ -5,6 +6,7 @@ from PIL import Image
 from torchvision import transforms
 from mmdet.datasets.builder import PIPELINES
 from torchvision import transforms as TF
+import torch.nn.functional as F
 from vggt.utils.load_fn import load_and_preprocess_images
 @PIPELINES.register_module()
 class LoadMultiViewImageFromFiles(object):
@@ -22,7 +24,8 @@ class LoadMultiViewImageFromFiles(object):
             is_train=False,
             img_norm_cfg=None,
             load_stereo_depth=False,
-            color_jitter=(0.4, 0.4, 0.4)
+            color_jitter=(0.4, 0.4, 0.4),
+            load_flow=False
         ):
         super().__init__()
 
@@ -31,6 +34,7 @@ class LoadMultiViewImageFromFiles(object):
         self.img_norm_cfg = img_norm_cfg
 
         self.load_stereo_depth = load_stereo_depth
+        self.load_flow = load_flow
         self.color_jitter = (
             transforms.ColorJitter(*color_jitter) if color_jitter else None
         )
@@ -116,9 +120,38 @@ class LoadMultiViewImageFromFiles(object):
         
         return img
     
-    def get_inputs(self, results, flip=None, scale=None):
-        img_filenames = results['img_filename']
+    def flow_transform(self, flow, resize_dims, crop, flip, rotate, orig_size):
+        """Apply the same spatial transforms on flow field."""
+        scale_x = resize_dims[0] / orig_size[1]
+        scale_y = resize_dims[1] / orig_size[0]
+        flow = torch.from_numpy(flow).permute(2, 0, 1).unsqueeze(0).float()  # 1x2xHxW
+        flow = F.interpolate(flow, size=resize_dims[::-1], mode='bilinear', align_corners=True)
+        flow[:, 0] *= scale_x
+        flow[:, 1] *= scale_y
 
+        x0, y0, x1, y1 = crop
+        flow = flow[:, :, y0:y1, x0:x1]
+
+        if flip:
+            flow = torch.flip(flow, dims=[3])
+            flow[:, 0] = -flow[:, 0]
+
+        if rotate != 0:
+            theta = rotate / 180 * np.pi
+            rot_mat = torch.tensor(
+                [[np.cos(theta), -np.sin(theta)],
+                 [np.sin(theta), np.cos(theta)]],
+                dtype=flow.dtype,
+                device=flow.device,
+            )
+            flow = transforms.functional.rotate(flow, angle=rotate, expand=False)
+            vec = flow.permute(0, 2, 3, 1)
+            vec = torch.matmul(vec, rot_mat.t())
+            flow = vec.permute(0, 3, 1, 2)
+
+        return flow.squeeze(0)
+
+    def get_inputs(self, results, img_filenames, flip=None, scale=None, img_augs=None):
         focal_length = results['focal_length']
         baseline = results['baseline']
         to_tensor = TF.ToTensor()
@@ -132,7 +165,7 @@ class LoadMultiViewImageFromFiles(object):
             post_rot = torch.eye(2)
             post_trans = torch.zeros(2)
 
-            if i == 0:
+            if img_augs is None and i == 0:
                 img_augs = self.sample_augmentation(H=img.height, W=img.width, flip=flip, scale=scale)
             resize, resize_dims, crop, flip, rotate = img_augs
             img, post_rot2, post_tran2 = self.img_transform(
@@ -183,13 +216,47 @@ class LoadMultiViewImageFromFiles(object):
         for i in range(num):
             result_list.append(torch.cat([x[i] for x in data_lists], dim=0))
         
-        results['focal_length'] = torch.tensor(focal_length, dtype=torch.float32)
-        results['baseline']  = torch.tensor(baseline, dtype=torch.float32)
+        results['focal_length'] = torch.as_tensor(focal_length, dtype=torch.float32)
+        results['baseline']  = torch.as_tensor(baseline, dtype=torch.float32)
         results['raw_img'] = raw_img_list
 
-        return result_list, img_aux
+        return result_list, img_aux, img_augs
 
     def __call__(self, results):
-        results['img_inputs'], results['img_aux'] = self.get_inputs(results)
+        # current frame
+        img_inputs, img_aux, img_augs = self.get_inputs(results, results['img_filename'])
+        results['img_inputs'], results['img_aux'] = img_inputs, img_aux
+
+        # history frames
+        if 'history_img_filename' in results and len(results['history_img_filename']) > 0:
+            history_inputs = []
+            history_aux = []
+            for hist_filenames in results['history_img_filename']:
+                h_inputs, h_aux, _ = self.get_inputs(results, hist_filenames, img_augs=img_augs)
+                history_inputs.append(h_inputs)
+                history_aux.append(h_aux)
+            # stack along history dimension
+            history_inputs = [torch.stack([h[i] for h in history_inputs], dim=0) for i in range(len(history_inputs[0]))]
+            history_aux = torch.stack(history_aux, dim=0)
+            results['history_img_inputs'] = history_inputs
+            results['history_img_aux'] = history_aux
+
+        # load precomputed flow (one per history step)
+        if self.load_flow and 'flow_paths' in results:
+            flows = []
+            resize, resize_dims, crop, flip, rotate = img_augs
+            for flow_path in results['flow_paths']:
+                if flow_path is None or (not os.path.exists(flow_path)):
+                    # placeholder zero flow
+                    out_h = crop[3] - crop[1]
+                    out_w = crop[2] - crop[0]
+                    zeros = torch.zeros((2, out_h, out_w))
+                    flows.append(zeros)
+                    continue
+                flow = np.load(flow_path)  # H, W, 2
+                flow_t = self.flow_transform(flow, resize_dims, crop, flip, rotate, orig_size=flow.shape[:2])
+                flows.append(flow_t)
+            if len(flows) > 0:
+                results['img_flow'] = torch.stack(flows, dim=0)
 
         return results
