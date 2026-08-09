@@ -1,5 +1,7 @@
 import os
+import json
 import misc as misc
+import time
 import torch
 from mmcv import Config
 from mmdet3d_plugin import *
@@ -25,7 +27,7 @@ def parse_config():
     parser = ArgumentParser()
     parser.add_argument('--config_path', default='./configs/semantic_kitti.py')
     parser.add_argument('--ckpt_path', default=None)
-    parser.add_argument('--seed', type=int, default=7240, help='random seed point')
+    parser.add_argument('--seed', type=int, default=42, help='random seed point')
     parser.add_argument('--log_folder', default='semantic_kitti')
     parser.add_argument('--save_path', default=None)
     parser.add_argument('--test_mapping', action='store_true')
@@ -34,6 +36,11 @@ def parse_config():
     parser.add_argument('--log_every_n_steps', type=int, default=100)
     parser.add_argument('--check_val_every_n_epoch', type=int, default=1)
     parser.add_argument('--pretrain', action='store_true')
+    parser.add_argument(
+        '--smoke_test',
+        action='store_true',
+        help='run forward/backward steps without validation or checkpoints',
+    )
 
     args = parser.parse_args()
     cfg = Config.fromfile(args.config_path)
@@ -97,6 +104,9 @@ if __name__ == '__main__':
         if resume_ckpt is not None:
             print(f"Resuming training from checkpoint: {resume_ckpt}")
 
+        callbacks = [LearningRateMonitor(logging_interval='step')]
+        if not config.smoke_test:
+            callbacks.insert(0, checkpoint_callback)
         trainer = pl.Trainer(
             devices=[i for i in range(num_gpu)],
             strategy=DDPStrategy(
@@ -105,15 +115,15 @@ if __name__ == '__main__':
             ),
             max_steps=config.training_steps,
             resume_from_checkpoint=resume_ckpt,
-            callbacks=[
-                checkpoint_callback,
-                LearningRateMonitor(logging_interval='step')
-            ],
+            callbacks=callbacks,
             logger=tb_logger,
             profiler=profiler,
             sync_batchnorm=True,
             log_every_n_steps=config['log_every_n_steps'],
-            check_val_every_n_epoch=config['check_val_every_n_epoch']
+            check_val_every_n_epoch=config['check_val_every_n_epoch'],
+            enable_checkpointing=not config.smoke_test,
+            limit_val_batches=0 if config.smoke_test else 1.0,
+            num_sanity_val_steps=0 if config.smoke_test else 2,
         )
         # Log effective train batches after Trainer is created.
         limit_tb = trainer.limit_train_batches
@@ -123,7 +133,39 @@ if __name__ == '__main__':
             effective_train_batches = int(len(train_loader) * float(limit_tb))
         print(f"limit_train_batches = {limit_tb}")
         print(f"effective_train_batches_this_epoch = {effective_train_batches}")
+        if torch.cuda.is_available():
+            torch.cuda.reset_peak_memory_stats()
+        training_started = time.monotonic()
         trainer.fit(model=model, datamodule=data_dm)
+        elapsed_seconds = time.monotonic() - training_started
+        if torch.cuda.is_available():
+            resource_state = torch.tensor(
+                [
+                    float(torch.cuda.max_memory_allocated()),
+                    float(torch.cuda.max_memory_reserved()),
+                    float(elapsed_seconds),
+                ],
+                dtype=torch.float64,
+                device=torch.device('cuda', torch.cuda.current_device()),
+            )
+            if dist.is_available() and dist.is_initialized():
+                dist.all_reduce(resource_state, op=dist.ReduceOp.MAX)
+            resource_values = resource_state.detach().cpu().tolist()
+        else:
+            resource_values = [0.0, 0.0, float(elapsed_seconds)]
+        if trainer.is_global_zero:
+            with open(os.path.join(log_folder, 'run_resources.json'), 'w') as handle:
+                json.dump(
+                    {
+                        'elapsed_seconds': resource_values[2],
+                        'peak_allocated_bytes_per_gpu': resource_values[0],
+                        'peak_reserved_bytes_per_gpu': resource_values[1],
+                        'visible_gpu_count': num_gpu,
+                    },
+                    handle,
+                    indent=2,
+                    sort_keys=True,
+                )
     else:
         trainer = pl.Trainer(
             devices=[i for i in range(num_gpu)],

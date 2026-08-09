@@ -4,6 +4,7 @@ import numpy as np
 from mmdet.datasets import DATASETS
 from torch.utils.data import Dataset
 from mmdet.datasets.pipelines import Compose
+from .temporal_utils import causal_history_positions
 
 @DATASETS.register_module()
 class SemanticKITTIDataset(Dataset):
@@ -21,13 +22,21 @@ class SemanticKITTIDataset(Dataset):
         load_continuous=False,
         mini_split=False,
         history=0,
+        history_stride=1,
+        history_unit='samples',
         flow_root=None,
+        flow_backward_root=None,
     ):
         super().__init__()
 
         self.load_continuous = load_continuous
-        self.history = history
+        self.history = max(0, int(history))
+        self.history_stride = max(1, int(history_stride))
+        if history_unit not in ('samples', 'frames'):
+            raise ValueError("history_unit must be 'samples' or 'frames'")
+        self.history_unit = history_unit
         self.flow_root = flow_root
+        self.flow_backward_root = flow_backward_root
         if mini_split: # for debug usage
             self.splits = {
                 "train": ["00"],
@@ -173,11 +182,16 @@ class SemanticKITTIDataset(Dataset):
                 history_filenames.append(cams)
             input_dict['history_img_filename'] = history_filenames
             input_dict['flow_paths'] = info.get("flow_paths", [])
+            input_dict['flow_backward_paths'] = info.get("flow_backward_paths", [])
             history_poses = info.get("history_poses", [])
+            history_stereo_depth_paths = info.get("history_stereo_depth_paths", [])
+            if history_poses and all(pose is not None for pose in history_poses):
+                input_dict['history_poses'] = np.stack(history_poses).astype(np.float32)
+            input_dict['history_stereo_depth_paths'] = history_stereo_depth_paths
             if len(history_poses) > 0 and history_poses[0] is not None:
                 input_dict['T_w_tm1'] = history_poses[0]
                 input_dict['lidar2global_tm1'] = history_poses[0]
-            if len(history_voxel_paths) > 0:
+            if history_voxel_paths and all(path is not None for path in history_voxel_paths):
                 input_dict['history_gt_occ'] = self.get_history_ann_info(history_voxel_paths)
 
         # gt_occ is None for test-set
@@ -250,35 +264,97 @@ class SemanticKITTIDataset(Dataset):
                     history_left = []
                     history_right = []
                     flow_paths = []
+                    flow_backward_paths = []
                     history_poses = []
+                    history_stereo_depth_paths = []
                     history_voxel_paths = []
-                    for h in range(1, self.history + 1):
-                        prev_pos = pos - h
-                        if prev_pos < 0:
-                            continue
-                        prev_idx = indices[prev_pos]
-                        prev_scan = scans[prev_idx]
+                    if self.history_unit == 'samples':
+                        history_positions = [
+                            pos - h * self.history_stride
+                            for h in range(1, self.history + 1)
+                            if pos - h * self.history_stride >= 0
+                        ]
+                        history_scans = [scans[indices[p]] for p in history_positions]
+                    else:
+                        current_frame = int(scans[idx]['frame_id'])
+                        history_frame_ids = causal_history_positions(
+                            range(len(poses)) if poses is not None else [],
+                            current_frame,
+                            self.history,
+                            self.history_stride,
+                        ) if poses is not None and current_frame < len(poses) else []
+                        history_scans = []
+                        for history_frame in history_frame_ids:
+                            frame_id = '{:06d}'.format(history_frame)
+                            image_2_path = os.path.join(
+                                self.data_root, 'sequences', sequence, 'image_2', frame_id + '.png'
+                            )
+                            image_3_path = os.path.join(
+                                self.data_root, 'sequences', sequence, 'image_3', frame_id + '.png'
+                            )
+                            depth_path = os.path.join(
+                                self.stereo_depth_root, 'sequences', sequence, frame_id + '.npy'
+                            )
+                            pose = poses[history_frame] if poses is not None and history_frame < len(poses) else None
+                            voxel_path = os.path.join(
+                                self.ann_file, sequence, frame_id + '_1_1.npy'
+                            )
+                            if not os.path.isfile(voxel_path):
+                                voxel_path = None
+                            if not (
+                                os.path.isfile(image_2_path)
+                                and os.path.isfile(image_3_path)
+                                and os.path.isfile(depth_path)
+                                and pose is not None
+                            ):
+                                continue
+                            history_scans.append(dict(
+                                img_2_path=image_2_path,
+                                img_3_path=image_3_path,
+                                frame_id=frame_id,
+                                stereo_depth_path=depth_path,
+                                pose=pose,
+                                voxel_path=voxel_path,
+                            ))
+
+                    for h, prev_scan in enumerate(history_scans, start=1):
                         history_left.append(prev_scan["img_2_path"])
                         history_right.append(prev_scan["img_3_path"])
                         history_poses.append(prev_scan.get("pose", None))
+                        history_stereo_depth_paths.append(prev_scan["stereo_depth_path"])
                         history_voxel_paths.append(prev_scan.get("voxel_path", None))
                         if self.flow_root is not None:
                             cur_frame_id = scans[idx]["frame_id"]
-                            flow_path = os.path.join(self.flow_root, sequence, f"{cur_frame_id}_t-{h:02d}.npy")
+                            offset = h * self.history_stride
+                            flow_path = os.path.join(self.flow_root, sequence, f"{cur_frame_id}_t-{offset:02d}.npy")
                             flow_paths.append(flow_path if os.path.exists(flow_path) else None)
                         else:
                             flow_paths.append(None)
+                        if self.flow_backward_root is not None:
+                            cur_frame_id = scans[idx]["frame_id"]
+                            offset = h * self.history_stride
+                            backward_path = os.path.join(
+                                self.flow_backward_root,
+                                sequence,
+                                f"{cur_frame_id}_t-{offset:02d}.npy",
+                            )
+                            flow_backward_paths.append(
+                                backward_path if os.path.exists(backward_path) else None
+                            )
+                        else:
+                            flow_backward_paths.append(None)
                     scans[idx]["history_img_paths_left"] = history_left
                     scans[idx]["history_img_paths_right"] = history_right
                     scans[idx]["flow_paths"] = flow_paths
+                    scans[idx]["flow_backward_paths"] = flow_backward_paths
                     scans[idx]["history_poses"] = history_poses
+                    scans[idx]["history_stereo_depth_paths"] = history_stereo_depth_paths
                     scans[idx]["history_voxel_paths"] = history_voxel_paths
-                    if len(history_left) >= self.history:
+                    if len(history_left) == self.history:
                         valid_indices.append(idx)
 
             # keep only samples with sufficient history
-            if len(valid_indices) > 0:
-                scans = [scans[i] for i in valid_indices]
+            scans = [scans[i] for i in valid_indices]
 
         return scans  # return to self.data_infos
     

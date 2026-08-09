@@ -1,5 +1,214 @@
 import numpy as np
 
+
+class TemporalChangeMetrics:
+    """Streaming raw prediction-change rate for consecutive frames.
+
+    This intentionally reports the directly observable sequence metric rather
+    than naming it mSTCV: pose-warped mSTCV requires retaining dense predictions
+    and poses across distributed workers.  Lower ``change_rate`` is smoother.
+    """
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.changed = 0.0
+        self.valid = 0.0
+        self.previous = {}
+
+    def add_batch(self, prediction, target, sequences, frame_ids):
+        prediction = np.asarray(prediction)
+        target = np.asarray(target)
+        if isinstance(sequences, (str, bytes)):
+            sequences = [sequences]
+        if isinstance(frame_ids, (str, bytes, int, np.integer)):
+            frame_ids = [frame_ids]
+        for batch_index in range(prediction.shape[0]):
+            sequence = str(sequences[batch_index])
+            frame_id = int(frame_ids[batch_index])
+            previous = self.previous.get(sequence)
+            if previous is not None and frame_id == previous[0] + 1:
+                previous_prediction, previous_target = previous[1], previous[2]
+                valid = (target[batch_index] != 255) & (previous_target != 255)
+                self.changed += float(
+                    np.sum(prediction[batch_index][valid] != previous_prediction[valid])
+                )
+                self.valid += float(np.sum(valid))
+            self.previous[sequence] = (
+                frame_id,
+                np.copy(prediction[batch_index]),
+                np.copy(target[batch_index]),
+            )
+
+    def state_array(self):
+        return np.asarray([self.changed, self.valid], dtype=np.float64)
+
+    @staticmethod
+    def stats_from_state_array(state):
+        changed, valid = np.asarray(state, dtype=np.float64).tolist()
+        return {
+            'count': valid,
+            'change_rate': changed / valid if valid > 0 else 0.0,
+        }
+
+
+class DepthMetrics:
+    """Streaming metric-depth evaluation on a fixed sparse validity mask."""
+
+    STATE_KEYS = (
+        'count',
+        'abs_rel',
+        'sq_rel',
+        'sq_error',
+        'sq_log_error',
+        'delta1',
+        'delta2',
+        'delta3',
+    )
+
+    def __init__(self, min_depth=2.0, max_depth=58.0, distance_ranges=None):
+        self.min_depth = float(min_depth)
+        self.max_depth = float(max_depth)
+        self.distance_ranges = distance_ranges or (
+            (2.0, 20.0),
+            (20.0, 40.0),
+            (40.0, 58.0),
+        )
+        self.distance_ranges = tuple(
+            (float(lower), float(upper)) for lower, upper in self.distance_ranges
+        )
+        self.reset()
+
+    @staticmethod
+    def _empty_state():
+        return {
+            'count': 0.0,
+            'abs_rel': 0.0,
+            'sq_rel': 0.0,
+            'sq_error': 0.0,
+            'sq_log_error': 0.0,
+            'delta1': 0.0,
+            'delta2': 0.0,
+            'delta3': 0.0,
+        }
+
+    def reset(self):
+        self.overall = self._empty_state()
+        self.by_range = {
+            self._range_name(lower, upper): self._empty_state()
+            for lower, upper in self.distance_ranges
+        }
+
+    def state_array(self):
+        """Return additive sufficient statistics for distributed reduction."""
+        states = [self.overall] + [self.by_range[name] for name in self.by_range]
+        return np.asarray(
+            [[state[key] for key in self.STATE_KEYS] for state in states],
+            dtype=np.float64,
+        )
+
+    def stats_from_state_array(self, state_array):
+        state_array = np.asarray(state_array, dtype=np.float64)
+        expected_shape = (1 + len(self.by_range), len(self.STATE_KEYS))
+        if state_array.shape != expected_shape:
+            raise ValueError(
+                'depth metric state has shape {}, expected {}'.format(
+                    state_array.shape, expected_shape
+                )
+            )
+        states = [
+            dict(zip(self.STATE_KEYS, values.tolist())) for values in state_array
+        ]
+        stats = self._finalize(states[0])
+        stats['ranges'] = {
+            name: self._finalize(states[index + 1])
+            for index, name in enumerate(self.by_range)
+        }
+        return stats
+
+    @staticmethod
+    def _range_name(lower, upper):
+        return '{}_{}m'.format(int(lower), int(upper))
+
+    @staticmethod
+    def _to_numpy(value):
+        if hasattr(value, 'detach'):
+            value = value.detach().cpu().numpy()
+        return np.asarray(value, dtype=np.float64)
+
+    @staticmethod
+    def _accumulate(state, prediction, target):
+        if target.size == 0:
+            return
+        error = prediction - target
+        abs_error = np.abs(error)
+        ratio = np.maximum(prediction / target, target / prediction)
+        state['count'] += float(target.size)
+        state['abs_rel'] += float(np.sum(abs_error / target))
+        state['sq_rel'] += float(np.sum((error ** 2) / target))
+        state['sq_error'] += float(np.sum(error ** 2))
+        state['sq_log_error'] += float(
+            np.sum((np.log(prediction) - np.log(target)) ** 2)
+        )
+        state['delta1'] += float(np.sum(ratio < 1.25))
+        state['delta2'] += float(np.sum(ratio < 1.25 ** 2))
+        state['delta3'] += float(np.sum(ratio < 1.25 ** 3))
+
+    def add_batch(self, prediction, target):
+        prediction = self._to_numpy(prediction)
+        target = self._to_numpy(target)
+        if prediction.shape != target.shape:
+            raise ValueError(
+                'depth prediction and target shapes differ: {} vs {}'.format(
+                    prediction.shape, target.shape
+                )
+            )
+        valid = np.isfinite(prediction) & np.isfinite(target)
+        valid &= target >= self.min_depth
+        valid &= target < self.max_depth
+        valid &= prediction > 1e-6
+        pred_valid = np.clip(prediction[valid], 1e-6, self.max_depth)
+        target_valid = target[valid]
+        self._accumulate(self.overall, pred_valid, target_valid)
+
+        for lower, upper in self.distance_ranges:
+            range_mask = valid & (target >= lower) & (target < upper)
+            range_prediction = np.clip(prediction[range_mask], 1e-6, self.max_depth)
+            self._accumulate(
+                self.by_range[self._range_name(lower, upper)],
+                range_prediction,
+                target[range_mask],
+            )
+
+    @staticmethod
+    def _finalize(state):
+        count = state['count']
+        if count <= 0:
+            return {
+                'count': 0.0,
+                'abs_rel': 0.0,
+                'sq_rel': 0.0,
+                'rmse': 0.0,
+                'rmse_log': 0.0,
+                'delta1': 0.0,
+                'delta2': 0.0,
+                'delta3': 0.0,
+            }
+        return {
+            'count': count,
+            'abs_rel': state['abs_rel'] / count,
+            'sq_rel': state['sq_rel'] / count,
+            'rmse': np.sqrt(state['sq_error'] / count),
+            'rmse_log': np.sqrt(state['sq_log_error'] / count),
+            'delta1': state['delta1'] / count,
+            'delta2': state['delta2'] / count,
+            'delta3': state['delta3'] / count,
+        }
+
+    def get_stats(self):
+        return self.stats_from_state_array(self.state_array())
+
 class SSCMetrics:
     def __init__(self, n_classes):
         self.n_classes = n_classes

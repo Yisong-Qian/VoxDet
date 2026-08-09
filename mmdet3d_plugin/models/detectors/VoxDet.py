@@ -1,5 +1,7 @@
 import torch
 import torch.nn as nn
+import numpy as np
+import time
 from mmcv.runner import BaseModule
 from mmdet.models import DETECTORS
 from mmdet3d.models import builder
@@ -16,6 +18,15 @@ from mmdet3d_plugin.models.modules.temporal_tpv_reg_enhancer import TemporalTPVR
 from mmdet3d_plugin.models.modules.temporal_regression_fusion import (
     ConfidenceMapEstimator,
     Temporal2DConvFusion,
+)
+from mmdet3d_plugin.models.modules.temporal_fusion import (
+    TemporalFeatureFusion2D,
+    TemporalVolumeFusion,
+    flow_warp_with_validity,
+    forward_backward_consistency_mask,
+    rigid_flow_from_depth,
+    resize_flow,
+    warp_volume_to_current,
 )
 
 #沿某个维度dim，从当前位置向“正方向”统计有多少个连续相同值，用作与gt_offset
@@ -100,6 +111,7 @@ class VoxDet(BaseModule):
         flow_bev_injection=False,
         temporal_reg_2d_fusion=None,
         temporal_reg_enhance=None,
+        temporal_fusion=None,
         use_history_offset_loss=False,
         history_offset_loss_weight=0.0,
     ):
@@ -128,6 +140,106 @@ class VoxDet(BaseModule):
             self.pts_bbox_head_aux = builder.build_head(pts_bbox_head_aux)
         #保存depth loss开关   
         self.depth_loss = depth_loss
+
+        # Unified causal temporal path.  Legacy FGFA / Flow-LSS / TPV switches
+        # remain available for controlled S1/S2 comparisons, but new work
+        # should be configured through this single dictionary.
+        self.temporal_fusion_cfg = temporal_fusion or {}
+        self.temporal_fusion_enabled = bool(
+            self.temporal_fusion_cfg.get('enabled', False)
+        )
+        self.temporal_mode = self.temporal_fusion_cfg.get('mode', 'hybrid')
+        if self.temporal_mode not in ('2d', '3d', 'hybrid'):
+            raise ValueError("temporal_fusion.mode must be '2d', '3d', or 'hybrid'")
+        self.temporal_num_history = max(
+            0, int(self.temporal_fusion_cfg.get('num_history', 3))
+        )
+        self.temporal_frame_stride = max(
+            1, int(self.temporal_fusion_cfg.get('frame_stride', 1))
+        )
+        self.temporal_alignment = self.temporal_fusion_cfg.get('alignment', 'flow')
+        self.temporal_bidirectional_flow = bool(
+            self.temporal_fusion_cfg.get('bidirectional_flow', True)
+        )
+        self.temporal_decouple_depth = bool(
+            self.temporal_fusion_cfg.get('decouple_depth', True)
+        )
+        self.temporal_dynamic_mask = bool(
+            self.temporal_fusion_cfg.get('dynamic_mask', True)
+        )
+        self.temporal_strict = bool(self.temporal_fusion_cfg.get('strict', True))
+        self.temporal_injection = self.temporal_fusion_cfg.get('injection', 'both')
+        if self.temporal_injection not in ('classification', 'regression', 'both'):
+            raise ValueError(
+                "temporal_fusion.injection must be classification, regression, or both"
+            )
+        self.temporal_pc_range = self.temporal_fusion_cfg.get(
+            'point_cloud_range', None
+        )
+        self.temporal_visible_history_weight = float(
+            self.temporal_fusion_cfg.get('visible_history_weight', 0.25)
+        )
+        self.temporal_hidden_ce_weight = float(
+            self.temporal_fusion_cfg.get('hidden_ce_weight', 0.0)
+        )
+        self.temporal_kl_weight = float(
+            self.temporal_fusion_cfg.get('kl_weight', 0.0)
+        )
+        self.temporal_profile_efficiency = bool(
+            self.temporal_fusion_cfg.get('profile_efficiency', False)
+        )
+        self.temporal_fuser_2d = None
+        self.temporal_fuser_3d = None
+        self._temporal_history_neck = None
+        self._temporal_flow_valid_feature = None
+        self._temporal_hidden_volume = None
+        self._temporal_current_volume = None
+        self._temporal_aligned_volumes = None
+        self._temporal_aligned_validity = None
+        self._temporal_current_frustum = None
+        self._temporal_current_visibility = None
+        self._temporal_diagnostics = {}
+
+        if self.temporal_fusion_enabled:
+            channels_2d = int(getattr(self.depth_net, 'numC_input', 512))
+            channels_3d = int(getattr(self.depth_net, 'numC_Trans', 128))
+            if self.temporal_mode in ('2d', 'hybrid'):
+                self.temporal_fuser_2d = TemporalFeatureFusion2D(
+                    channels=channels_2d,
+                    mode=self.temporal_fusion_cfg.get(
+                        'fusion_2d', 'masked_attention'
+                    ),
+                    num_history=self.temporal_num_history,
+                    embed_channels=self.temporal_fusion_cfg.get(
+                        'attention_channels_2d', None
+                    ),
+                    temperature=self.temporal_fusion_cfg.get(
+                        'attention_temperature', 1.0
+                    ),
+                    temporal_decay=self.temporal_fusion_cfg.get(
+                        'temporal_decay', 0.1
+                    ),
+                    residual_init=self.temporal_fusion_cfg.get(
+                        'residual_init_2d', 0.0
+                    ),
+                )
+            if self.temporal_mode in ('3d', 'hybrid'):
+                self.temporal_fuser_3d = TemporalVolumeFusion(
+                    channels=channels_3d,
+                    mode=self.temporal_fusion_cfg.get('fusion_3d', 'mean'),
+                    embed_channels=self.temporal_fusion_cfg.get(
+                        'attention_channels_3d', None
+                    ),
+                    temperature=self.temporal_fusion_cfg.get(
+                        'attention_temperature', 1.0
+                    ),
+                    temporal_decay=self.temporal_fusion_cfg.get(
+                        'temporal_decay', 0.1
+                    ),
+                    residual_init=self.temporal_fusion_cfg.get(
+                        'residual_init_3d', 0.0
+                    ),
+                )
 
         #初始化GMFlow模块，是否使用在线光流
         self.gmflow_cfg = gmflow_cfg
@@ -615,10 +727,16 @@ class VoxDet(BaseModule):
         """
         if self.gmflow_model is None:
             return None
-
-        # support both B x T x C x H x W and B x T x N x C x H x W
         if hist_imgs is None or hist_imgs.numel() == 0:
             return None
+        self.gmflow_model.eval()
+        profile_start = None
+        if self.temporal_profile_efficiency:
+            if torch.cuda.is_available() and hist_imgs.is_cuda:
+                torch.cuda.synchronize(hist_imgs.device)
+            profile_start = time.perf_counter()
+
+        # support both B x T x C x H x W and B x T x N x C x H x W
         hist_limit = self.fgfa_num_history if self.fgfa_num_history is not None else hist_imgs.shape[1]
         if hist_imgs.dim() == 6 and hist_imgs.shape[2] > 1 and (hist_limit is None or hist_limit > 0):
             # ensure time dimension is axis=1, camera axis=2
@@ -659,12 +777,559 @@ class VoxDet(BaseModule):
         flow = outputs['flow_preds'][-1]  # [B*T,2,H,W]
         flow = padder.unpad(flow)
         flow = flow.view(B, T, 2, H, W)
+        if profile_start is not None:
+            if torch.cuda.is_available() and flow.is_cuda:
+                torch.cuda.synchronize(flow.device)
+            self._temporal_diagnostics['gmflow_seconds'] = (
+                self._temporal_diagnostics.get('gmflow_seconds', 0.0)
+                + time.perf_counter() - profile_start
+            )
         return flow
+
+    @torch.no_grad()
+    def _compute_reverse_flow_online(self, hist_imgs, cur_imgs):
+        """Compute current-to-history flow for every causal history frame."""
+        if self.gmflow_model is None or hist_imgs is None or hist_imgs.numel() == 0:
+            return None
+        profile_start = None
+        if self.temporal_profile_efficiency:
+            if torch.cuda.is_available() and hist_imgs.is_cuda:
+                torch.cuda.synchronize(hist_imgs.device)
+            profile_start = time.perf_counter()
+        if hist_imgs.dim() == 6:
+            hist_imgs = hist_imgs[:, :, 0]
+        if cur_imgs.dim() == 5:
+            cur_imgs = cur_imgs[:, 0]
+        batch, time, channels, height, width = hist_imgs.shape
+        mean = torch.tensor(
+            [0.485, 0.456, 0.406], device=hist_imgs.device, dtype=torch.float32
+        ).view(1, 1, channels, 1, 1)
+        std = torch.tensor(
+            [0.229, 0.224, 0.225], device=hist_imgs.device, dtype=torch.float32
+        ).view(1, 1, channels, 1, 1)
+        history_raw = ((hist_imgs * std + mean) * 255.0).float()
+        current_raw = ((cur_imgs.unsqueeze(1) * std + mean) * 255.0).float()
+        source = current_raw.expand(-1, time, -1, -1, -1).reshape(
+            batch * time, channels, height, width
+        )
+        target = history_raw.reshape(batch * time, channels, height, width)
+        padder = InputPadder(source.shape, padding_factor=self.gmflow_padding)
+        source_pad, target_pad = padder.pad(source.contiguous(), target.contiguous())
+        self.gmflow_model.eval()
+        outputs = self.gmflow_model(
+            source_pad,
+            target_pad,
+            attn_splits_list=self.gmflow_attn_splits,
+            corr_radius_list=self.gmflow_corr_radius,
+            prop_radius_list=self.gmflow_prop_radius,
+            pred_bidir_flow=False,
+        )
+        flow = padder.unpad(outputs['flow_preds'][-1])
+        flow = flow.reshape(batch, time, 2, height, width)
+        if profile_start is not None:
+            if torch.cuda.is_available() and flow.is_cuda:
+                torch.cuda.synchronize(flow.device)
+            self._temporal_diagnostics['gmflow_seconds'] = (
+                self._temporal_diagnostics.get('gmflow_seconds', 0.0)
+                + time.perf_counter() - profile_start
+            )
+        return flow
+
+    def _normalize_unified_history(self, history_img_inputs, current_imgs):
+        if history_img_inputs is None or not history_img_inputs:
+            return None, None
+        history_imgs = history_img_inputs[0]
+        if not torch.is_tensor(history_imgs):
+            return None, None
+        if history_imgs.dim() == 5:
+            history_imgs = history_imgs.unsqueeze(2)
+        if history_imgs.dim() != 6:
+            return None, None
+        if (
+            history_imgs.shape[1] == current_imgs.shape[1]
+            and history_imgs.shape[2] != current_imgs.shape[1]
+        ):
+            history_img_inputs = [
+                value.transpose(1, 2)
+                if torch.is_tensor(value) and value.dim() >= 3
+                else value
+                for value in history_img_inputs
+            ]
+            history_imgs = history_img_inputs[0]
+        time = min(history_imgs.shape[1], self.temporal_num_history)
+        if time <= 0:
+            return None, None
+        return history_imgs[:, :time], history_img_inputs
+
+    def _encode_unified_history_neck(self, history_imgs):
+        batch, time, cams, channels, height, width = history_imgs.shape
+        encoded = self.image_encoder(
+            history_imgs.reshape(batch * time, cams, channels, height, width)
+        )
+        return encoded.reshape(
+            batch, time, cams, encoded.shape[2], encoded.shape[3], encoded.shape[4]
+        )
+
+    def _apply_unified_temporal_2d(
+        self,
+        current_context_feature,
+        current_depth_feature,
+        current_imgs,
+        history_img_inputs,
+        img_inputs=None,
+        img_metas=None,
+        history_stereo_depth=None,
+        history_poses=None,
+        img_flow=None,
+        img_flow_backward=None,
+        img_flow_valid=None,
+        img_flow_backward_valid=None,
+    ):
+        if not self.temporal_fusion_enabled or self.temporal_mode not in ('2d', 'hybrid'):
+            return current_context_feature, current_depth_feature
+        history_imgs, normalized_inputs = self._normalize_unified_history(
+            history_img_inputs, current_imgs
+        )
+        if history_imgs is None:
+            return current_context_feature, current_depth_feature
+
+        batch, time, cams, _, image_h, image_w = history_imgs.shape
+        history_feature = self._encode_unified_history_neck(history_imgs).to(
+            device=current_context_feature.device,
+            dtype=current_context_feature.dtype,
+        )
+        self._temporal_history_neck = history_feature
+        feature_h, feature_w = current_context_feature.shape[-2:]
+
+        aligned = history_feature
+        valid = current_context_feature.new_ones(
+            batch, time, cams, 1, feature_h, feature_w
+        )
+        forward_flow = None
+        backward_flow = None
+        use_flow_alignment = self.temporal_alignment in ('flow', 'flow_pose', 'hybrid')
+        if use_flow_alignment:
+            forward_flow = img_flow
+            if forward_flow is not None and forward_flow.dim() == 4:
+                forward_flow = forward_flow.unsqueeze(1)
+            if forward_flow is not None:
+                forward_flow = forward_flow[:, :time]
+            if forward_flow is None:
+                forward_flow = self.compute_flow_online(history_imgs, current_imgs)
+
+            backward_flow = img_flow_backward
+            if backward_flow is not None and backward_flow.dim() == 4:
+                backward_flow = backward_flow.unsqueeze(1)
+            if backward_flow is not None:
+                backward_flow = backward_flow[:, :time]
+            need_backward = self.temporal_bidirectional_flow or self.temporal_dynamic_mask
+            if need_backward and backward_flow is None:
+                backward_flow = self._compute_reverse_flow_online(
+                    history_imgs, current_imgs
+                )
+
+            if forward_flow is None:
+                if self.temporal_strict:
+                    raise RuntimeError(
+                        '2D temporal fusion requires offline flow or an initialized GMFlow model'
+                    )
+                return current_context_feature, current_depth_feature
+            forward_feature = resize_flow(
+                forward_flow.to(current_context_feature.device),
+                (feature_h, feature_w),
+            )
+            backward_feature = None
+            if backward_flow is not None:
+                backward_feature = resize_flow(
+                    backward_flow.to(current_context_feature.device),
+                    (feature_h, feature_w),
+                )
+            # Exact backward warping uses current-to-history flow.  The
+            # forward-only fallback is retained solely for the S2-style
+            # unidirectional control.
+            sampling_feature = (
+                -backward_feature if backward_feature is not None else forward_feature
+            )
+            flat_history = history_feature.reshape(
+                batch * time * cams,
+                history_feature.shape[3],
+                feature_h,
+                feature_w,
+            )
+            flat_flow = sampling_feature.unsqueeze(2).expand(
+                -1, -1, cams, -1, -1, -1
+            ).reshape(batch * time * cams, 2, feature_h, feature_w)
+            warped, in_bounds = flow_warp_with_validity(flat_history, flat_flow)
+            aligned = warped.reshape(
+                batch, time, cams, history_feature.shape[3], feature_h, feature_w
+            )
+            valid = in_bounds.reshape(batch, time, cams, 1, feature_h, feature_w)
+
+            if backward_flow is not None:
+                consistency = forward_backward_consistency_mask(
+                    forward_feature, backward_feature,
+                    alpha=float(self.temporal_fusion_cfg.get('flow_consistency_alpha', 0.01)),
+                    beta=float(self.temporal_fusion_cfg.get('flow_consistency_beta', 0.5)),
+                )
+                valid = valid * consistency.unsqueeze(2)
+            elif self.temporal_bidirectional_flow and self.temporal_strict:
+                raise RuntimeError(
+                    'bidirectional_flow=True but current-to-history flow is unavailable'
+                )
+
+            if (
+                self.temporal_dynamic_mask
+                and history_stereo_depth is not None
+                and history_poses is not None
+                and img_inputs is not None
+            ):
+                current_pose = self._current_pose_from_metadata(img_metas)
+                if current_pose is not None:
+                    rigid_flows = []
+                    rigid_validity = []
+                    rigid_time = min(
+                        time,
+                        history_stereo_depth.shape[1],
+                        history_poses.shape[1],
+                    )
+                    for index in range(rigid_time):
+                        history_frame_inputs = self._select_history_inputs(
+                            normalized_inputs, img_inputs, index=index
+                        )
+                        rigid_flow, rigid_valid = rigid_flow_from_depth(
+                            history_stereo_depth[:, index].to(
+                                device=current_context_feature.device,
+                                dtype=torch.float32,
+                            ),
+                            history_frame_inputs[3][:, 0],
+                            history_frame_inputs[6][:, 0],
+                            history_frame_inputs[4][:, 0],
+                            history_frame_inputs[5][:, 0],
+                            img_inputs[3][:, 0],
+                            img_inputs[6][:, 0],
+                            img_inputs[4][:, 0],
+                            img_inputs[5][:, 0],
+                            history_poses[:, index],
+                            current_pose,
+                        )
+                        rigid_flows.append(rigid_flow)
+                        rigid_validity.append(rigid_valid)
+                    if rigid_flows:
+                        rigid_flow = torch.stack(rigid_flows, dim=1)
+                        rigid_valid = torch.stack(rigid_validity, dim=1)
+                        optical_flow = forward_flow[:, :rigid_time].to(
+                            rigid_flow.device, rigid_flow.dtype
+                        )
+                        residual = (optical_flow - rigid_flow).pow(2).sum(
+                            dim=2, keepdim=True
+                        ).sqrt()
+                        rigid_magnitude = rigid_flow.pow(2).sum(
+                            dim=2, keepdim=True
+                        ).sqrt()
+                        dynamic = residual > (
+                            float(self.temporal_fusion_cfg.get('dynamic_abs_threshold', 2.0))
+                            + float(self.temporal_fusion_cfg.get('dynamic_rel_threshold', 0.1))
+                            * rigid_magnitude
+                        )
+                        reliable_static = (~dynamic) | (rigid_valid <= 0)
+                        reliable_static = F.interpolate(
+                            reliable_static.reshape(
+                                batch * rigid_time, 1, image_h, image_w
+                            ).float(),
+                            size=(feature_h, feature_w),
+                            mode='nearest',
+                        )
+                        static_current, _ = flow_warp_with_validity(
+                            reliable_static,
+                            sampling_feature[:, :rigid_time].reshape(
+                                batch * rigid_time, 2, feature_h, feature_w
+                            ),
+                        )
+                        static_current = static_current.reshape(
+                            batch, rigid_time, 1, 1, feature_h, feature_w
+                        )
+                        valid[:, :rigid_time] = (
+                            valid[:, :rigid_time] * static_current
+                        )
+                        self._temporal_diagnostics['dynamic_ratio'] = (
+                            dynamic.float() * rigid_valid
+                        ).sum() / rigid_valid.sum().clamp_min(1.0)
+
+            if img_flow_valid is not None:
+                supplied_valid = img_flow_valid
+                if supplied_valid.dim() == 4:
+                    supplied_valid = supplied_valid.unsqueeze(1)
+                supplied_valid = F.interpolate(
+                    supplied_valid[:, :time].reshape(-1, 1, image_h, image_w).float(),
+                    size=(feature_h, feature_w),
+                    mode='nearest',
+                )
+                supplied_valid, _ = flow_warp_with_validity(
+                    supplied_valid,
+                    sampling_feature.reshape(
+                        batch * time, 2, feature_h, feature_w
+                    ),
+                )
+                supplied_valid = supplied_valid.reshape(
+                    batch, time, 1, 1, feature_h, feature_w
+                )
+                valid = valid * supplied_valid.to(valid.dtype)
+            if img_flow_backward_valid is not None and backward_flow is not None:
+                supplied_valid = img_flow_backward_valid
+                if supplied_valid.dim() == 4:
+                    supplied_valid = supplied_valid.unsqueeze(1)
+                supplied_valid = F.interpolate(
+                    supplied_valid[:, :time].reshape(-1, 1, image_h, image_w).float(),
+                    size=(feature_h, feature_w),
+                    mode='nearest',
+                ).reshape(batch, time, 1, 1, feature_h, feature_w)
+                valid = valid * supplied_valid.to(valid.dtype)
+
+        fused, attention = self.temporal_fuser_2d(
+            current_context_feature, aligned, valid
+        )
+        self._temporal_flow_valid_feature = valid
+        self._temporal_diagnostics['attention_2d'] = attention
+        self._temporal_diagnostics['valid_2d'] = valid
+        if self.temporal_decouple_depth:
+            return fused, current_depth_feature
+        return fused, fused
+
+    @staticmethod
+    def _metadata_with_stereo_depth(img_metas, stereo_depth):
+        if not isinstance(img_metas, dict):
+            raise TypeError('temporal stereo lifting expects img_metas to be a dictionary')
+        history_meta = dict(img_metas)
+        history_meta['stereo_depth'] = stereo_depth
+        return history_meta
+
+    def _temporal_point_cloud_range(self, img_metas):
+        if self.temporal_pc_range is not None:
+            return self.temporal_pc_range
+        if isinstance(img_metas, dict) and 'pc_range' in img_metas:
+            value = img_metas['pc_range']
+            if torch.is_tensor(value):
+                value = value[0] if value.ndim > 1 else value
+                return value.detach().cpu().tolist()
+            if isinstance(value, np.ndarray):
+                value = value[0] if value.ndim > 1 else value
+                return value.tolist()
+            return value
+        if hasattr(self, 'img_view_transformer'):
+            grid = getattr(self.img_view_transformer, 'grid_config', None)
+            if grid is not None:
+                return [
+                    grid['xbound'][0], grid['ybound'][0], grid['zbound'][0],
+                    grid['xbound'][1], grid['ybound'][1], grid['zbound'][1],
+                ]
+        return None
+
+    @staticmethod
+    def _current_pose_from_metadata(img_metas):
+        if not isinstance(img_metas, dict):
+            return None
+        for key in ('T_w_t', 'lidar2global', 'ego2global'):
+            if key in img_metas:
+                return img_metas[key]
+        return None
+
+    def _apply_unified_temporal_3d(
+        self,
+        current_volume,
+        current_visibility,
+        current_depth,
+        img_inputs,
+        img_metas,
+        history_img_inputs,
+        history_stereo_depth,
+        history_poses,
+    ):
+        fuse_3d = self.temporal_fusion_enabled and self.temporal_mode in ('3d', 'hybrid')
+        compute_regions = bool(
+            self.temporal_fusion_cfg.get('compute_region_metrics', False)
+        ) and not self.training
+        if not fuse_3d and not compute_regions:
+            return current_volume
+        if current_volume is None:
+            return current_volume
+        history_imgs, normalized_inputs = self._normalize_unified_history(
+            history_img_inputs, img_inputs[0]
+        )
+        if history_imgs is None:
+            return current_volume
+        if history_stereo_depth is None or history_poses is None:
+            if self.temporal_strict:
+                raise RuntimeError(
+                    '3D temporal fusion requires history_stereo_depth and complete history_poses'
+                )
+            return current_volume
+        batch, time = history_imgs.shape[:2]
+        time = min(time, history_stereo_depth.shape[1], history_poses.shape[1])
+        if time <= 0:
+            return current_volume
+        if self._temporal_history_neck is None:
+            self._temporal_history_neck = self._encode_unified_history_neck(
+                history_imgs[:, :time]
+            )
+        history_neck = self._temporal_history_neck[:, :time]
+        current_pose = self._current_pose_from_metadata(img_metas)
+        point_cloud_range = self._temporal_point_cloud_range(img_metas)
+        if current_pose is None or point_cloud_range is None:
+            if self.temporal_strict:
+                raise RuntimeError('3D temporal fusion requires current pose and point-cloud range')
+            return current_volume
+
+        aligned_volumes = []
+        aligned_validity = []
+        if current_visibility is None:
+            current_visible = current_volume.detach().abs().sum(
+                dim=1, keepdim=True
+            ) > 1e-6
+        else:
+            current_visible = current_visibility.detach() > 0
+        self._temporal_current_frustum = self._build_current_frustum_mask(
+            current_volume, img_inputs, point_cloud_range
+        )
+        self._temporal_current_visibility = current_visible
+        hidden_history_visible = []
+        for index in range(time):
+            history_frame_inputs = self._select_history_inputs(
+                normalized_inputs, img_inputs, index=index
+            )
+            history_feature = history_neck[:, index].to(
+                device=current_volume.device, dtype=current_volume.dtype
+            )
+            history_meta = self._metadata_with_stereo_depth(
+                img_metas,
+                history_stereo_depth[:, index].to(current_volume.device),
+            )
+            history_mlp = self.depth_net.get_mlp_input(*history_frame_inputs[1:7])
+            history_context, history_depth = self.depth_net(
+                [history_feature] + history_frame_inputs[1:7] + [history_mlp],
+                history_meta,
+            )
+            history_volume = self.img_view_transformer(
+                history_context, history_depth, history_frame_inputs[1:7]
+            )
+            history_visibility = self.proposal_layer(
+                history_frame_inputs[1:7], history_meta
+            )
+            aligned, pose_valid = warp_volume_to_current(
+                history_volume,
+                current_pose,
+                history_poses[:, index],
+                point_cloud_range,
+            )
+            aligned_visibility, visibility_valid = warp_volume_to_current(
+                history_visibility,
+                current_pose,
+                history_poses[:, index],
+                point_cloud_range,
+            )
+            observed = aligned_visibility.detach() > 0
+            raw_valid = pose_valid * visibility_valid * observed.to(pose_valid.dtype)
+
+            if self._temporal_flow_valid_feature is not None:
+                confidence_2d = self._temporal_flow_valid_feature[:, index]
+                confidence_volume = self.img_view_transformer(
+                    confidence_2d,
+                    current_depth,
+                    img_inputs[1:7],
+                )
+                confidence_volume = confidence_volume / (
+                    confidence_volume + 1.0
+                )
+                raw_valid = raw_valid * confidence_volume.clamp(0.0, 1.0)
+
+            hidden_history_visible.append(
+                (raw_valid > 0) & (~current_visible)
+            )
+            visible_preference = torch.where(
+                current_visible,
+                raw_valid.new_full((), self.temporal_visible_history_weight),
+                raw_valid.new_ones(()),
+            )
+            aligned_volumes.append(aligned)
+            aligned_validity.append(raw_valid * visible_preference)
+
+        histories = torch.stack(aligned_volumes, dim=1)
+        validity = torch.stack(aligned_validity, dim=1)
+        if fuse_3d:
+            fused, attention = self.temporal_fuser_3d(
+                current_volume, histories, validity
+            )
+        else:
+            fused, attention = current_volume, None
+        self._temporal_hidden_volume = torch.stack(
+            hidden_history_visible, dim=1
+        ).any(dim=1)
+        self._temporal_current_volume = current_volume
+        self._temporal_aligned_volumes = histories
+        self._temporal_aligned_validity = validity
+        self._temporal_diagnostics['attention_3d'] = attention
+        self._temporal_diagnostics['valid_3d'] = validity
+        return fused
+
+    @staticmethod
+    def _build_current_frustum_mask(volume, img_inputs, point_cloud_range):
+        batch, _, size_x, size_y, size_z = volume.shape
+        device = volume.device
+        dtype = torch.float32
+        x0, y0, z0, x1, y1, z1 = [float(v) for v in point_cloud_range]
+        xs = x0 + (torch.arange(size_x, device=device, dtype=dtype) + 0.5) * (x1 - x0) / size_x
+        ys = y0 + (torch.arange(size_y, device=device, dtype=dtype) + 0.5) * (y1 - y0) / size_y
+        zs = z0 + (torch.arange(size_z, device=device, dtype=dtype) + 0.5) * (z1 - z0) / size_z
+        xx, yy, zz = torch.meshgrid(xs, ys, zs)
+        points = torch.stack((xx, yy, zz, torch.ones_like(xx)), dim=0).reshape(1, 4, -1)
+        points = points.expand(batch, -1, -1)
+
+        intrinsics = img_inputs[3].to(device=device, dtype=dtype)
+        post_rots = img_inputs[4].to(device=device, dtype=dtype)
+        post_trans = img_inputs[5].to(device=device, dtype=dtype)
+        cam2lidars = img_inputs[6].to(device=device, dtype=dtype)
+        image_h, image_w = img_inputs[0].shape[-2:]
+        visible = torch.zeros(batch, points.shape[-1], device=device, dtype=torch.bool)
+        for camera in range(intrinsics.shape[1]):
+            camera_points = torch.linalg.solve(cam2lidars[:, camera], points)
+            xyz = camera_points[:, :3]
+            pixels = torch.bmm(intrinsics[:, camera, :3, :3], xyz)
+            depth = pixels[:, 2]
+            pixels = pixels / depth.unsqueeze(1).clamp_min(1e-6)
+            pixels = torch.bmm(post_rots[:, camera, :3, :3], pixels)
+            pixels = pixels + post_trans[:, camera, :3].unsqueeze(-1)
+            visible = visible | (
+                (depth > 1e-3)
+                & (pixels[:, 0] >= 0)
+                & (pixels[:, 0] <= image_w - 1)
+                & (pixels[:, 1] >= 0)
+                & (pixels[:, 1] <= image_h - 1)
+            )
+        return visible.reshape(batch, 1, size_x, size_y, size_z)
     
     #主特征提取函数，从当前图象、历史图象、光流等输入中，构建当前帧的voxel feature
-    def extract_img_feat(self, img_inputs, img_metas, img_flow=None, history_img_inputs=None):
+    def extract_img_feat(
+        self,
+        img_inputs,
+        img_metas,
+        img_flow=None,
+        img_flow_backward=None,
+        img_flow_valid=None,
+        img_flow_backward_valid=None,
+        history_img_inputs=None,
+        history_stereo_depth=None,
+        history_poses=None,
+    ):
         #取当前图象
         imgs = img_inputs[0]
+        self._temporal_history_neck = None
+        self._temporal_flow_valid_feature = None
+        self._temporal_hidden_volume = None
+        self._temporal_current_volume = None
+        self._temporal_aligned_volumes = None
+        self._temporal_aligned_validity = None
+        self._temporal_current_frustum = None
+        self._temporal_current_visibility = None
+        self._temporal_diagnostics = {}
         B, N, C, imH, imW = imgs.size()
         self._temporal_flow_bev = None
         imgs_flat = imgs.view(B * N, C, imH, imW)
@@ -1070,12 +1735,42 @@ class VoxDet(BaseModule):
         else:
             raise ValueError(f"Unsupported FGFA position: {fgfa_position}")
 
+        img_enc_feats_ctx, img_enc_feats_depth = self._apply_unified_temporal_2d(
+            current_context_feature=img_enc_feats_ctx,
+            current_depth_feature=img_enc_feats_depth,
+            current_imgs=imgs,
+            history_img_inputs=history_img_inputs,
+            img_inputs=img_inputs,
+            img_metas=img_metas,
+            history_stereo_depth=history_stereo_depth,
+            history_poses=history_poses,
+            img_flow=img_flow,
+            img_flow_backward=img_flow_backward,
+            img_flow_valid=img_flow_valid,
+            img_flow_backward_valid=img_flow_backward_valid,
+        )
+
         #根据当前图象编码特征和相机参数，预测context和depth
-        if self.use_decoupled_fgfa and self.use_fgfa:
-            context, _ = self.depth_net([img_enc_feats_ctx] + img_inputs[1:7] + [mlp_input], img_metas)
-            _, depth = self.depth_net([img_enc_feats_depth] + img_inputs[1:7] + [mlp_input], img_metas)
+        use_separate_depth_features = (
+            (self.use_decoupled_fgfa and self.use_fgfa)
+            or (
+                self.temporal_fusion_enabled
+                and self.temporal_mode in ('2d', 'hybrid')
+                and self.temporal_decouple_depth
+                and history_img_inputs is not None
+            )
+        )
+        if use_separate_depth_features:
+            context, _ = self.depth_net(
+                [img_enc_feats_ctx] + img_inputs[1:7] + [mlp_input], img_metas
+            )
+            _, depth = self.depth_net(
+                [img_enc_feats_depth] + img_inputs[1:7] + [mlp_input], img_metas
+            )
         else:
-            context, depth = self.depth_net([img_enc_feats_ctx] + img_inputs[1:7] + [mlp_input], img_metas)
+            context, depth = self.depth_net(
+                [img_enc_feats_ctx] + img_inputs[1:7] + [mlp_input], img_metas
+            )
         #1, 1, 128, 48, 160 生成coarse_queries
         if hasattr(self, 'img_view_transformer'):
             coarse_queries = self.img_view_transformer(context, depth, img_inputs[1:7]) # V_QA  把context/depth/相机参数变成3D/BEV空间的coarse query
@@ -1134,13 +1829,35 @@ class VoxDet(BaseModule):
             cls_coarse_queries = reg_coarse_queries
 
         proposal = self.proposal_layer(img_inputs[1:7], img_metas)  #生成proposal/query引导VoxFormer_head
+        unified_temporal_volume = self._apply_unified_temporal_3d(
+            current_volume=coarse_queries,
+            current_visibility=proposal,
+            current_depth=depth,
+            img_inputs=img_inputs,
+            img_metas=img_metas,
+            history_img_inputs=history_img_inputs,
+            history_stereo_depth=history_stereo_depth,
+            history_poses=history_poses,
+        )
+        unified_reg_fused = False
+        if unified_temporal_volume is not coarse_queries:
+            if self.temporal_injection in ('classification', 'both'):
+                cls_coarse_queries = unified_temporal_volume
+            if self.temporal_injection in ('regression', 'both'):
+                reg_coarse_queries = unified_temporal_volume
+                unified_reg_fused = self.temporal_injection == 'regression'
+
         #运行分类分支的VoxFormer_head生成voxel feature
         x_cls = self._run_voxformer_head(
             context, depth, proposal, img_inputs, img_metas, cls_coarse_queries
         )
 
         x_reg = None
-        if temporal_reg_volume is not None or (self.flow_lss_reg_only and reg_branch_has_fused_bev):
+        if (
+            unified_reg_fused
+            or temporal_reg_volume is not None
+            or (self.flow_lss_reg_only and reg_branch_has_fused_bev)
+        ):
             x_reg = self._run_voxformer_head(
                 context, depth, proposal, img_inputs, img_metas, reg_coarse_queries
             )
@@ -1426,6 +2143,124 @@ class VoxDet(BaseModule):
 
         return voxel_feats_enc
 
+    def _build_unified_temporal_aux_losses(self, logits, gt_occ):
+        losses = {}
+        hidden = self._temporal_hidden_volume
+        if self.temporal_hidden_ce_weight > 0 and hidden is not None:
+            hidden_full = F.interpolate(
+                hidden.float(), size=gt_occ.shape[1:], mode='nearest'
+            ).squeeze(1).bool()
+            hidden_full = hidden_full & (gt_occ != 255)
+            if hidden_full.any():
+                class_weights = getattr(self.pts_bbox_head, 'class_weights', None)
+                if class_weights is not None:
+                    class_weights = class_weights.to(
+                        device=logits.device, dtype=logits.dtype
+                    )
+                per_voxel = F.cross_entropy(
+                    logits,
+                    gt_occ.long(),
+                    weight=class_weights,
+                    ignore_index=255,
+                    reduction='none',
+                )
+                losses['loss_temporal_hidden_ce'] = (
+                    self.temporal_hidden_ce_weight * per_voxel[hidden_full].mean()
+                )
+
+        if (
+            self.temporal_kl_weight > 0
+            and self._temporal_current_volume is not None
+            and self._temporal_aligned_volumes is not None
+            and self._temporal_aligned_validity is not None
+        ):
+            current = self._temporal_current_volume
+            histories = self._temporal_aligned_volumes
+            validity = self._temporal_aligned_validity
+            weights = validity / validity.sum(dim=1, keepdim=True).clamp_min(1e-6)
+            historical_target = (weights * histories).sum(dim=1)
+            valid_static = validity.sum(dim=1).squeeze(1) > 0
+
+            gt_coarse = F.interpolate(
+                gt_occ.unsqueeze(1).float(), size=current.shape[-3:], mode='nearest'
+            ).squeeze(1).long()
+            dynamic_ids = self.temporal_fusion_cfg.get(
+                'dynamic_class_ids', (1, 2, 3, 4, 5, 6, 7, 8)
+            )
+            static = gt_coarse != 255
+            for class_id in dynamic_ids:
+                static = static & (gt_coarse != int(class_id))
+            mask = valid_static & static
+            if mask.any():
+                temperature = float(
+                    self.temporal_fusion_cfg.get('kl_temperature', 1.0)
+                )
+                log_prob = F.log_softmax(current / temperature, dim=1)
+                target_prob = F.softmax(
+                    historical_target.detach() / temperature, dim=1
+                )
+                kl = F.kl_div(log_prob, target_prob, reduction='none').sum(dim=1)
+                losses['loss_temporal_static_kl'] = (
+                    self.temporal_kl_weight
+                    * temperature * temperature
+                    * kl[mask].mean()
+                )
+        return losses
+
+    def _build_temporal_region_masks(self, target_size):
+        if self._temporal_current_volume is None:
+            return None
+        visible = self._temporal_current_visibility
+        if visible is None:
+            visible = self._temporal_current_volume.detach().abs().sum(
+                dim=1, keepdim=True
+            ) > 1e-6
+        hidden = self._temporal_hidden_volume
+        if hidden is None:
+            hidden = torch.zeros_like(visible)
+        visible = F.interpolate(
+            visible.float(), size=target_size, mode='nearest'
+        ).squeeze(1).bool()
+        hidden = F.interpolate(
+            hidden.float(), size=target_size, mode='nearest'
+        ).squeeze(1).bool()
+        frustum = self._temporal_current_frustum
+        if frustum is None:
+            frustum = torch.ones_like(visible)
+        else:
+            frustum = F.interpolate(
+                frustum.float(), size=target_size, mode='nearest'
+            ).squeeze(1).bool()
+        return {
+            'current_visible': visible,
+            'history_visible_current_hidden': hidden,
+            'current_occluded_history_visible': hidden & frustum,
+            'current_out_of_view_history_visible': hidden & (~frustum),
+            'current_out_of_view': ~frustum,
+            'current_unobserved': ~visible,
+        }
+
+    def _build_temporal_efficiency_output(self):
+        if not self.temporal_profile_efficiency:
+            return None
+        cache_bytes = 0
+        for value in (
+            self._temporal_history_neck,
+            self._temporal_aligned_volumes,
+            self._temporal_aligned_validity,
+        ):
+            if torch.is_tensor(value):
+                cache_bytes += value.numel() * value.element_size()
+        output = {
+            'gmflow_seconds': float(
+                self._temporal_diagnostics.get('gmflow_seconds', 0.0)
+            ),
+            'history_cache_bytes': float(cache_bytes),
+        }
+        if torch.cuda.is_available():
+            output['max_memory_bytes'] = float(torch.cuda.max_memory_allocated())
+        return output
+
     def forward_train(self, data_dict):
         #获取输入
         img_inputs = data_dict['img_inputs']
@@ -1436,7 +2271,15 @@ class VoxDet(BaseModule):
         history_gt_occ = data_dict.get('history_gt_occ', None)
         #提取图象体素特征
         img_voxel_feats, depth, proposal, reg_img_voxel_feats = self.extract_img_feat(
-            img_inputs, img_metas, img_flow=img_flow, history_img_inputs=history_img_inputs
+            img_inputs,
+            img_metas,
+            img_flow=img_flow,
+            img_flow_backward=data_dict.get('img_flow_backward'),
+            img_flow_valid=data_dict.get('img_flow_valid'),
+            img_flow_backward_valid=data_dict.get('img_flow_backward_valid'),
+            history_img_inputs=history_img_inputs,
+            history_stereo_depth=data_dict.get('history_stereo_depth'),
+            history_poses=data_dict.get('history_poses'),
         )
         #编码cls/reg特征
         voxel_feats_enc = self._encode_occ_features(img_voxel_feats, reg_img_voxel_feats)
@@ -1549,6 +2392,11 @@ class VoxDet(BaseModule):
 
         #取出历史帧标签history_gt_occ
         losses.update(losses_occupancy) #加入总loss
+        losses.update(
+            self._build_unified_temporal_aux_losses(
+                output['output_voxels'], gt_occ
+            )
+        )
         #history offset loss，当前帧预测的回归结果，不仅要你和当前GT，也要和历史对齐后的几何结构保持一致
         if self.use_history_offset_loss and self.history_offset_loss_weight > 0:
             hist_gt = self._select_history_gt_occ(history_gt_occ)
@@ -1587,10 +2435,19 @@ class VoxDet(BaseModule):
             'pred': pred,
             'gt_occ': gt_occ
         }
+        region_masks = self._build_temporal_region_masks(gt_occ.shape[1:])
+        if region_masks is not None:
+            train_output['region_masks'] = region_masks
 
         return train_output
     #测试流程，不算loss
     def forward_test(self, data_dict):
+        inference_start = None
+        if self.temporal_profile_efficiency:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+                torch.cuda.reset_peak_memory_stats()
+            inference_start = time.perf_counter()
         img_inputs = data_dict['img_inputs']
         img_metas = data_dict['img_metas']
         gt_occ = data_dict['gt_occ'] if 'gt_occ' in data_dict.keys() else None
@@ -1598,7 +2455,15 @@ class VoxDet(BaseModule):
         history_img_inputs = data_dict.get('history_img_inputs', None)
 
         img_voxel_feats, depth, proposal, reg_img_voxel_feats = self.extract_img_feat(
-            img_inputs, img_metas, img_flow=img_flow, history_img_inputs=history_img_inputs
+            img_inputs,
+            img_metas,
+            img_flow=img_flow,
+            img_flow_backward=data_dict.get('img_flow_backward'),
+            img_flow_valid=data_dict.get('img_flow_valid'),
+            img_flow_backward_valid=data_dict.get('img_flow_backward_valid'),
+            history_img_inputs=history_img_inputs,
+            history_stereo_depth=data_dict.get('history_stereo_depth'),
+            history_poses=data_dict.get('history_poses'),
         )
         voxel_feats_enc = self._encode_occ_features(img_voxel_feats, reg_img_voxel_feats)
 
@@ -1623,6 +2488,16 @@ class VoxDet(BaseModule):
             'pred': pred,
             'gt_occ': gt_occ
         }
+        if gt_occ is not None:
+            region_masks = self._build_temporal_region_masks(gt_occ.shape[1:])
+            if region_masks is not None:
+                test_output['region_masks'] = region_masks
+        efficiency = self._build_temporal_efficiency_output()
+        if efficiency is not None:
+            if torch.cuda.is_available():
+                torch.cuda.synchronize()
+            efficiency['inference_seconds'] = time.perf_counter() - inference_start
+            test_output['temporal_efficiency'] = efficiency
 
         return test_output
 

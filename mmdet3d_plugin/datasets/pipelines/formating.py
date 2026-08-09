@@ -79,10 +79,29 @@ class CollectData(object):
         for key in self.meta_keys:
             if key in results:
                 img_metas[key] = results[key]
+        for key in ('T_w_t', 'lidar2global', 'ego2global'):
+            if key in results and key not in img_metas:
+                img_metas[key] = results[key]
 
         data['img_metas'] = img_metas
         for key in self.keys:
             data[key] = results[key]
+        # Temporal fields are optional by design: single-frame configurations
+        # remain unchanged, while temporal configs do not need to duplicate the
+        # complete pipeline merely to collect newly available clip metadata.
+        temporal_keys = (
+            'history_img_inputs',
+            'history_gt_occ',
+            'history_stereo_depth',
+            'history_poses',
+            'img_flow',
+            'img_flow_backward',
+            'img_flow_valid',
+            'img_flow_backward_valid',
+        )
+        for key in temporal_keys:
+            if key in results and key not in data:
+                data[key] = results[key]
         return data
 
     def __repr__(self):

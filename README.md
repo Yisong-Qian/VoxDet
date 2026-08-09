@@ -172,6 +172,11 @@ VoxDet provides multiple configuration files for different scenarios:
 - `configs/baseline-dev-semantickitti-cam.py`: Improved baseline with engineering tricks
 - `configs/pretrain.py`: first-stage depth pretraining. You need to use organize_ckpt.py to process checkpoint for model loading if you want to re-do this step by yourself. [onedrive](https://1drv.ms/u/c/350a4d1d810f5398/EbTX6xv2NylIq3CYhgJKxKwBh0aV0Q7XUe7pK9eTEptUcg?e=4JImgH) is out trained model, which is suggested to use directly.
 
+The causal multi-frame 2D/3D fusion path and controlled S0--S7 matrix are
+documented in [docs/temporal_fusion.md](docs/temporal_fusion.md). Every temporal
+experiment is run once with the VoxDet baseline seed, `seed=42`.
+
+
 
 
 ## 📈 Training Logs
