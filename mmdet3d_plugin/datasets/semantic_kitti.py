@@ -202,6 +202,7 @@ class SemanticKITTIDataset(Dataset):
     def load_annotations(self, ann_file=None):
         scans = []
         seq_to_indices = {}
+        sequence_poses = {}
         for sequence in self.sequences:
             calib = self.read_calib(
                 os.path.join(self.data_root, "sequences", sequence, "calib.txt")
@@ -213,6 +214,7 @@ class SemanticKITTIDataset(Dataset):
             proj_matrix_3 = P3 @ T_velo_2_cam
             pose_path = os.path.join(self.data_root, "sequences", sequence, "poses.txt")
             poses = self.read_poses(pose_path, T_velo_2_cam)
+            sequence_poses[sequence] = poses
 
             voxel_base_path = os.path.join(self.ann_file, sequence)
             img_base_path = os.path.join(self.data_root, "sequences", sequence)
@@ -260,6 +262,7 @@ class SemanticKITTIDataset(Dataset):
             # attach history frame paths and flow files
             valid_indices = []
             for sequence, indices in seq_to_indices.items():
+                poses = sequence_poses.get(sequence)
                 for pos, idx in enumerate(indices):
                     history_left = []
                     history_right = []
