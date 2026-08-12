@@ -6,6 +6,9 @@ set -euo pipefail
 selection="${1:-all}"
 seed=42
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+output_root="${TEMPORAL_OUTPUT_ROOT:-${root_dir}}"
+log_suffix="${TEMPORAL_LOG_SUFFIX:-}"
+max_steps="${TEMPORAL_MAX_STEPS:-}"
 cd "${root_dir}"
 
 declare -A configs=(
@@ -25,11 +28,21 @@ run_one() {
     echo "Unknown ablation ${name}; expected S0..S7 or all" >&2
     exit 2
   fi
-  python main.py \
-    --config_path "${configs[${name}]}" \
-    --log_folder "temporal-${name,,}-seed42" \
-    --seed "${seed}" \
+  local -a command=(
+    python main.py
+    --config_path "${configs[${name}]}"
+    --log_folder "${output_root}/temporal-${name,,}-seed42${log_suffix}"
+    --seed "${seed}"
     --log_every_n_steps 100
+  )
+  if [[ -n "${max_steps}" ]]; then
+    if [[ ! "${max_steps}" =~ ^[1-9][0-9]*$ ]]; then
+      echo "TEMPORAL_MAX_STEPS must be a positive integer" >&2
+      exit 2
+    fi
+    command+=(--max_steps "${max_steps}")
+  fi
+  "${command[@]}"
 }
 
 if [[ "${selection}" == "all" ]]; then

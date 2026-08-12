@@ -21,6 +21,25 @@ temporal_data = importlib.util.module_from_spec(DATA_SPEC)
 DATA_SPEC.loader.exec_module(temporal_data)
 
 
+def test_camera_to_lidar_ignores_layout_dependent_trailing_fields():
+    rotation = torch.eye(3).reshape(1, 1, 3, 3)
+    translation = torch.tensor([[[1.0, 2.0, 3.0]]])
+    common = [torch.empty(1), rotation, translation]
+    history_inputs = common + [torch.empty(1) for _ in range(4)]
+    current_inputs = common + [torch.empty(1) for _ in range(3)] + [
+        torch.full((1, 4, 4), 99.0),
+        torch.full((1, 1, 4, 4), -99.0),
+    ]
+
+    history_transform = temporal.camera_to_lidar_from_img_inputs(history_inputs)
+    current_transform = temporal.camera_to_lidar_from_img_inputs(current_inputs)
+    expected = torch.eye(4).reshape(1, 1, 4, 4)
+    expected[..., :3, 3] = translation
+
+    torch.testing.assert_close(history_transform, expected)
+    torch.testing.assert_close(current_transform, expected)
+
+
 def test_zero_flow_is_identity_and_in_bounds():
     feature = torch.randn(2, 4, 5, 7)
     flow = torch.zeros(2, 2, 5, 7)

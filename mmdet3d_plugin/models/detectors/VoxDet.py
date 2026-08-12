@@ -22,6 +22,7 @@ from mmdet3d_plugin.models.modules.temporal_regression_fusion import (
 from mmdet3d_plugin.models.modules.temporal_fusion import (
     TemporalFeatureFusion2D,
     TemporalVolumeFusion,
+    camera_to_lidar_from_img_inputs,
     flow_warp_with_validity,
     forward_backward_consistency_mask,
     rigid_flow_from_depth,
@@ -996,17 +997,23 @@ class VoxDet(BaseModule):
                         history_frame_inputs = self._select_history_inputs(
                             normalized_inputs, img_inputs, index=index
                         )
+                        history_cam2lidar = camera_to_lidar_from_img_inputs(
+                            history_frame_inputs
+                        )
+                        current_cam2lidar = camera_to_lidar_from_img_inputs(
+                            img_inputs
+                        )
                         rigid_flow, rigid_valid = rigid_flow_from_depth(
                             history_stereo_depth[:, index].to(
                                 device=current_context_feature.device,
                                 dtype=torch.float32,
                             ),
                             history_frame_inputs[3][:, 0],
-                            history_frame_inputs[6][:, 0],
+                            history_cam2lidar[:, 0],
                             history_frame_inputs[4][:, 0],
                             history_frame_inputs[5][:, 0],
                             img_inputs[3][:, 0],
-                            img_inputs[6][:, 0],
+                            current_cam2lidar[:, 0],
                             img_inputs[4][:, 0],
                             img_inputs[5][:, 0],
                             history_poses[:, index],
@@ -1286,7 +1293,9 @@ class VoxDet(BaseModule):
         intrinsics = img_inputs[3].to(device=device, dtype=dtype)
         post_rots = img_inputs[4].to(device=device, dtype=dtype)
         post_trans = img_inputs[5].to(device=device, dtype=dtype)
-        cam2lidars = img_inputs[6].to(device=device, dtype=dtype)
+        cam2lidars = camera_to_lidar_from_img_inputs(img_inputs).to(
+            device=device, dtype=dtype
+        )
         image_h, image_w = img_inputs[0].shape[-2:]
         visible = torch.zeros(batch, points.shape[-1], device=device, dtype=torch.bool)
         for camera in range(intrinsics.shape[1]):

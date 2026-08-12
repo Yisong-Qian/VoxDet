@@ -12,6 +12,47 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 
+def camera_to_lidar_from_img_inputs(img_inputs):
+    """Build camera-to-LiDAR matrices from the stable rotation/translation fields.
+
+    The current-frame pipeline inserts a BDA matrix before the original
+    ``sensor2sensors`` field, while raw history inputs retain the seven-field
+    image-loader layout.  Consequently, the camera transform is not at a
+    stable tuple index.  Rotation and translation are always fields 1 and 2,
+    so construct the homogeneous transform from those fields instead.
+    """
+    if img_inputs is None or len(img_inputs) < 3:
+        raise ValueError("img_inputs must contain rotation and translation fields")
+    rotation = img_inputs[1]
+    translation = img_inputs[2]
+    if not torch.is_tensor(rotation) or not torch.is_tensor(translation):
+        raise TypeError("camera rotation and translation must be tensors")
+    if rotation.shape[-2:] != (3, 3):
+        raise ValueError(
+            "camera rotation must end in [3,3], got {}".format(
+                tuple(rotation.shape)
+            )
+        )
+    if translation.shape != rotation.shape[:-2] + (3,):
+        raise ValueError(
+            "camera translation shape {} does not match rotation shape {}".format(
+                tuple(translation.shape), tuple(rotation.shape)
+            )
+        )
+
+    transform = torch.zeros(
+        rotation.shape[:-2] + (4, 4),
+        device=rotation.device,
+        dtype=rotation.dtype,
+    )
+    transform[..., :3, :3] = rotation
+    transform[..., :3, 3] = translation.to(
+        device=rotation.device, dtype=rotation.dtype
+    )
+    transform[..., 3, 3] = 1
+    return transform
+
+
 def resize_flow(flow, size):
     """Resize a flow field and preserve its displacement units."""
     if flow is None:

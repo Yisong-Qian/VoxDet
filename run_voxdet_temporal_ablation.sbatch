@@ -18,6 +18,12 @@ TEMPORAL_WORKSPACE=${TEMPORAL_WORKSPACE:-${SLURM_SUBMIT_DIR:-}}
 TEMPORAL_CONDA_ROOT=/dss/dssmcmlfs01/pn39qo/pn39qo-dss-0000/di97fer/miniconda3
 TEMPORAL_TASK_ID=${SLURM_ARRAY_TASK_ID:-${TEMPORAL_VARIANT_INDEX:-}}
 TEMPORAL_SEED=42
+TEMPORAL_OUTPUT_ROOT=${TEMPORAL_OUTPUT_ROOT:-${TEMPORAL_WORKSPACE}}
+TEMPORAL_LOG_SUFFIX=${TEMPORAL_LOG_SUFFIX:-}
+export TEMPORAL_OUTPUT_ROOT TEMPORAL_LOG_SUFFIX
+if [[ -n "${TEMPORAL_MAX_STEPS:-}" ]]; then
+    export TEMPORAL_MAX_STEPS
+fi
 
 if [[ -z "${TEMPORAL_WORKSPACE}" || ! -f "${TEMPORAL_WORKSPACE}/main.py" ]]; then
     echo "Submit this script from a VoxDet source root or export TEMPORAL_WORKSPACE" >&2
@@ -30,7 +36,7 @@ fi
 
 TEMPORAL_VARIANT="S${TEMPORAL_TASK_ID}"
 TEMPORAL_VARIANT_LOWER="s${TEMPORAL_TASK_ID}"
-TEMPORAL_LOG_FOLDER=${TEMPORAL_WORKSPACE}/temporal-${TEMPORAL_VARIANT_LOWER}-seed${TEMPORAL_SEED}
+TEMPORAL_LOG_FOLDER=${TEMPORAL_OUTPUT_ROOT}/temporal-${TEMPORAL_VARIANT_LOWER}-seed${TEMPORAL_SEED}${TEMPORAL_LOG_SUFFIX}
 
 if [[ -e "${TEMPORAL_LOG_FOLDER}" ]] && \
    find "${TEMPORAL_LOG_FOLDER}" -mindepth 1 -print -quit | read -r; then
@@ -65,6 +71,7 @@ fi
     printf 'slurm_array_task_id=%s\n' "${TEMPORAL_TASK_ID}"
     printf 'slurm_node=%s\n' "${SLURMD_NODENAME:-unknown}"
     printf 'visible_gpus=%s\n' "${TEMPORAL_VISIBLE_GPUS}"
+    printf 'max_steps=%s\n' "${TEMPORAL_MAX_STEPS:-config_default}"
     printf 'git_commit=%s\n' "$(git rev-parse HEAD)"
     printf 'started_utc=%s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 } > "${TEMPORAL_LOG_FOLDER}/run_manifest.txt"

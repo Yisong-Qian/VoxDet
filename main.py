@@ -35,6 +35,12 @@ def parse_config():
     parser.add_argument('--eval', action='store_true')
     parser.add_argument('--log_every_n_steps', type=int, default=100)
     parser.add_argument('--check_val_every_n_epoch', type=int, default=1)
+    parser.add_argument(
+        '--max_steps',
+        type=int,
+        default=None,
+        help='override config.training_steps (useful for end-to-end smoke runs)',
+    )
     parser.add_argument('--pretrain', action='store_true')
     parser.add_argument(
         '--smoke_test',
@@ -44,6 +50,11 @@ def parse_config():
 
     args = parser.parse_args()
     cfg = Config.fromfile(args.config_path)
+
+    if args.max_steps is not None:
+        if args.max_steps <= 0:
+            parser.error('--max_steps must be positive')
+        cfg.training_steps = args.max_steps
 
     cfg.update(vars(args))
     return args, cfg
