@@ -53,6 +53,26 @@ def camera_to_lidar_from_img_inputs(img_inputs):
     return transform
 
 
+def normalize_history_frame_inputs(history_frame_inputs, current_img_inputs):
+    """Convert a raw history frame to the model's annotated image layout.
+
+    Raw histories contain seven fields and end in ``camera_to_lidar``.  The
+    annotation pipeline adds the clip-shared BDA transform at index 6 for the
+    current frame, moving ``camera_to_lidar`` to index 7.  History lifting must
+    receive that same BDA transform, not accidentally reinterpret its camera
+    matrix as BDA.
+    """
+    if history_frame_inputs is None:
+        return None
+    normalized = list(history_frame_inputs)
+    if len(normalized) == 7:
+        if current_img_inputs is None or len(current_img_inputs) < 7:
+            raise ValueError("current_img_inputs does not contain a BDA transform")
+        camera_to_lidar = normalized[6]
+        normalized = normalized[:6] + [current_img_inputs[6], camera_to_lidar]
+    return normalized
+
+
 def resize_flow(flow, size):
     """Resize a flow field and preserve its displacement units."""
     if flow is None:

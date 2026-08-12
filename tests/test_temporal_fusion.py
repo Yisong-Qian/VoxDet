@@ -40,6 +40,21 @@ def test_camera_to_lidar_ignores_layout_dependent_trailing_fields():
     torch.testing.assert_close(current_transform, expected)
 
 
+def test_raw_history_inherits_clip_bda_without_losing_camera_transform():
+    camera_to_lidar = torch.eye(4).reshape(1, 1, 4, 4)
+    camera_to_lidar[..., 0, 3] = 2.0
+    bda = torch.eye(4).reshape(1, 4, 4)
+    bda[..., 1, 3] = 3.0
+    raw_history = [torch.empty(1) for _ in range(6)] + [camera_to_lidar]
+    current = [torch.empty(1) for _ in range(6)] + [bda, torch.empty(1)]
+
+    normalized = temporal.normalize_history_frame_inputs(raw_history, current)
+
+    assert len(normalized) == 8
+    assert normalized[6] is bda
+    assert normalized[7] is camera_to_lidar
+
+
 def test_zero_flow_is_identity_and_in_bounds():
     feature = torch.randn(2, 4, 5, 7)
     flow = torch.zeros(2, 2, 5, 7)

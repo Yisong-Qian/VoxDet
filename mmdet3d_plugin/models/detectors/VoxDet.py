@@ -25,6 +25,7 @@ from mmdet3d_plugin.models.modules.temporal_fusion import (
     camera_to_lidar_from_img_inputs,
     flow_warp_with_validity,
     forward_backward_consistency_mask,
+    normalize_history_frame_inputs,
     rigid_flow_from_depth,
     resize_flow,
     warp_volume_to_current,
@@ -1969,7 +1970,7 @@ class VoxDet(BaseModule):
                 selected.append(h)
             else:
                 selected.append(h[:, t_idx])
-        return selected
+        return normalize_history_frame_inputs(selected, img_inputs)
 
     #从data_dict或者img_metas中提取，当前位姿和历史位姿
     def _extract_temporal_pose(self, data_dict, img_metas):
